@@ -19,6 +19,12 @@ CONF_TOKEN = "token"
 CONF_NAME = "name"
 DEFAULT_NAME = "Glovo"
 
+# The entry may also hold the email and password it signed in with (homeassistant.const
+# CONF_EMAIL / CONF_PASSWORD), to sign in again when Glovo rejects the tokens.
+
+# Shortest time between two automatic sign-ins with the stored password.
+MIN_SIGN_IN_INTERVAL_SEC = 300
+
 # Options keys.
 CONF_SCAN_INTERVAL = "scan_interval"
 

@@ -10,6 +10,7 @@ from functools import partial
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -23,6 +24,7 @@ from .const import (
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     FIXTURES_REL_PATH,
+    MIN_SIGN_IN_INTERVAL_SEC,
     TERMINAL_OVERALL_STATUSES,
 )
 
@@ -50,6 +52,7 @@ class GlovoDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # constant throughout the order lifecycle (original_eta).
         self._original_eta_order_id: int | str | None = None
         self._original_eta_value: str | None = None
+        self._last_sign_in: float | None = None
         super().__init__(
             hass,
             _LOGGER,
@@ -80,21 +83,35 @@ class GlovoDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 raise UpdateFailed(f"Invalid Glovo fixture files: {err}") from err
         else:
             token_json = self.config_entry.data[CONF_TOKEN]
+            fetch = partial(
+                glovo.get_last_active_order_summary,
+                fallback_order_id=fallback_order_id,
+                now=now,
+            )
             try:
-                summary, new_token = await self.hass.async_add_executor_job(
-                    partial(
-                        glovo.get_last_active_order_summary,
-                        token_json,
-                        fallback_order_id=fallback_order_id,
-                        now=now,
+                try:
+                    summary, new_token = await self.hass.async_add_executor_job(
+                        fetch, token_json
                     )
-                )
+                except RuntimeError as err:
+                    if not self._rejected(err):
+                        raise
+                    # The tokens are no longer accepted: sign in again with the stored
+                    # email and password, if the entry has them.
+                    token_json = await self._async_sign_in_again(token_json, err)
+                    summary, new_token = await self.hass.async_add_executor_job(
+                        fetch, token_json
+                    )
             except glovo.GlovoApiError as err:
                 if err.status in (401, 403):
                     raise ConfigEntryAuthFailed(
                         "Glovo token rejected, re-authentication required"
                     ) from err
                 raise UpdateFailed(f"Glovo API error: {err}") from err
+            except glovo.GlovoTwoFactorRequired as err:
+                raise ConfigEntryAuthFailed(
+                    "Glovo asks for a verification code, re-authentication required"
+                ) from err
             except RuntimeError as err:
                 # Raised when the refresh token is missing/invalid.
                 raise ConfigEntryAuthFailed(str(err)) from err
@@ -109,6 +126,43 @@ class GlovoDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         summary = self._apply_original_eta(summary)
         self._apply_dynamic_interval(summary)
         return summary
+
+    @staticmethod
+    def _rejected(err: Exception) -> bool:
+        """Whether Glovo turned the stored tokens down (as opposed to being unreachable)."""
+        if isinstance(err, glovo.GlovoApiError):
+            return err.status in (400, 401, 403)
+        return isinstance(err, RuntimeError) and not isinstance(
+            err, glovo.GlovoTwoFactorRequired
+        )
+
+    async def _async_sign_in_again(self, token_json: str, cause: Exception) -> str:
+        """Sign in with the stored email and password and keep the new tokens.
+
+        Raises the error that made it necessary when the entry has no password. The
+        device identity of the old tokens is reused, so Glovo sees the same device.
+        """
+        data = self.config_entry.data
+        email, password = data.get(CONF_EMAIL), data.get(CONF_PASSWORD)
+        if not email or not password:
+            raise cause
+        # Never hammer the sign-in: one attempt per few minutes, whatever the polling does.
+        now = time.monotonic()
+        if (
+            self._last_sign_in is not None
+            and now - self._last_sign_in < MIN_SIGN_IN_INTERVAL_SEC
+        ):
+            raise cause
+        self._last_sign_in = now
+        _LOGGER.debug("Glovo rejected the tokens; signing in again")
+        identity = glovo.identity_of(glovo.parse_token_json(token_json)) or None
+        new_token = await self.hass.async_add_executor_job(
+            glovo.login, email, password, identity
+        )
+        self.hass.config_entries.async_update_entry(
+            self.config_entry, data={**data, CONF_TOKEN: new_token}
+        )
+        return new_token
 
     def _apply_terminal_cache(self, summary: dict[str, Any]) -> dict[str, Any]:
         """Hold a just-finished order's status for a short grace period.

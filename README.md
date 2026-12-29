@@ -9,8 +9,9 @@ Home Assistant custom integration for the [Glovo](https://glovoapp.com/) deliver
 - **Live order tracking** — overall status, delivery stage, store, progress percent, and ETA
 - **Courier on the map** — `device_tracker` with the courier's live GPS position and heading
 - **Adaptive polling** — uses your configured interval (default 15 s) when idle, and automatically switches to the API-recommended interval while an order is active
-- **Token auto-refresh** — you enter a refresh token once; the integration keeps the short-lived access token fresh and persists it across restarts
-- **Re-authentication flow** — if the token is ever rejected, Home Assistant prompts you for a new one
+- **Email and password sign-in** — sign in as you would on glovoapp.com (with the SMS code when Glovo asks for one); or paste a refresh token instead
+- **Token auto-refresh** — the integration keeps the short-lived access token fresh and persists it across restarts; when Glovo rejects the tokens it signs in again with the stored password
+- **Re-authentication flow** — if that does not work either, Home Assistant prompts you for the password (or a new token)
 - **Options flow** — change the update interval (and refresh token) without removing the integration
 - **Localized** — translations for all Home Assistant UI languages (48 locales)
 - **Device triggers** — one automation trigger per order status (pick from the Glovo device in the UI)
@@ -29,9 +30,20 @@ Home Assistant custom integration for the [Glovo](https://glovoapp.com/) deliver
 
 Copy `custom_components/glovo` into your Home Assistant `config/custom_components/` directory and restart Home Assistant.
 
-## Getting the refresh token
+## Signing in
 
-The integration authenticates with a **refresh token** taken from your browser session on [glovoapp.com](https://glovoapp.com/):
+### Email and password (recommended)
+
+Choose **Email and password** when adding the integration and enter the email and password of your Glovo account. This is what glovoapp.com does: the password is exchanged for a short-lived access token (about 20 minutes) and a refresh token, and the integration keeps both fresh.
+
+- **The password is stored** in Home Assistant's configuration (`.storage`), like the tokens, so that the integration can sign in again when Glovo ends the session. It is sent only to `api.glovoapp.com`. Use the refresh token below if you do not want that.
+- The integration signs in as a device of its own, with a device id it keeps. If Glovo does not recognise the device it sends a **code by SMS** and the flow asks for it.
+- An account that only signs in with Google has no password; use the refresh token for it.
+- If a password sign-in does not work, please open an issue with the message Home Assistant shows. The sign-in was written from a recording of the website and could not be tried against every kind of account.
+
+### Refresh token
+
+Alternatively the integration authenticates with a **refresh token** taken from your browser session on [glovoapp.com](https://glovoapp.com/):
 
 1. Open [glovoapp.com](https://glovoapp.com/) and log in to your account.
 2. Open the browser DevTools (F12) → **Application** (Chrome) / **Storage** (Firefox) → **Local Storage** → `https://glovoapp.com`.
@@ -39,17 +51,17 @@ The integration authenticates with a **refresh token** taken from your browser s
 
 This long-lived token is exchanged for a short-lived access token by the integration; you only need to provide it once.
 
-The token is a long string starting with `eyJ`. If yours starts with `dh:`, Glovo issued a token type the integration cannot use. Log out, log in again in a private window and copy the new `glovo_refresh_token`. In testing, a login that asked for the SMS verification code returned an `eyJ` token, while a repeat login from an already trusted browser returned a `dh:` token.
+The token is a long string starting with `eyJ`. If yours starts with `dh:`, it cannot be used when pasted: choose **Email and password** instead (or log out, log in again in a private window and copy the new `glovo_refresh_token`; a login that asked for the SMS code returned an `eyJ` token in testing).
 
 ## Configuration
 
 1. Settings → **Devices & Services** → **Add Integration** → **Glovo**
-2. Paste the **refresh token** and set the **update interval** (seconds, default `15`)
-3. Submit — the token is validated immediately. An invalid token is rejected right away.
+2. Choose **Email and password** (or **Refresh token**), enter it and set the **update interval** (seconds, default `15`)
+3. Submit — the sign-in is checked immediately. A wrong password or token is rejected right away.
 
 Use **Configure** (Options) later to change the update interval, or to paste a new refresh token (leave the token field empty to keep the current one).
 
-> Multiple accounts are supported: add the integration once per account, each with its own refresh token. The optional **Account name** becomes the device name and part of the entity IDs. If left empty it defaults to the part of the account email before the `@` (for example `Glovo (jane.doe)`), or `Glovo <account id>` if the email can't be fetched. The same account can't be added twice.
+> Multiple accounts are supported: add the integration once per account, each with its own sign-in. The optional **Account name** becomes the device name and part of the entity IDs. If left empty it defaults to the part of the account email before the `@` (for example `Glovo (jane.doe)`), or `Glovo <account id>` if the email can't be fetched. The same account can't be added twice.
 
 Make sure your Home Assistant **timezone** is set correctly under **Settings → System → General**. ETA windows (`Original ETA`, scheduled delivery times) and minute countdowns (`ETA min` / `ETA max`) are calculated in that timezone — a wrong value will shift all arrival times.
 
@@ -235,7 +247,7 @@ The integration calls the Glovo customer API and builds a flat summary of the mo
 ## Requirements
 
 - Home Assistant `2024.12.0` or newer
-- A Glovo account and its `glovo_refresh_token` (see above)
+- A Glovo account: its email and password, or its `glovo_refresh_token` (see above)
 - Outbound internet access to `api.glovoapp.com`
 
 ## Disclaimer

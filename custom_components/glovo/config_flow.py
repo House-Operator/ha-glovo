@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import voluptuous as vol
@@ -13,7 +13,9 @@ from homeassistant.config_entries import (
     ConfigFlow,
     ConfigFlowResult,
     OptionsFlow,
+    SOURCE_REAUTH,
 )
+from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import selector
 
@@ -35,6 +37,19 @@ _LOGGER = logging.getLogger(__name__)
 
 _REFRESH_TOKEN_SELECTOR = selector.TextSelector(
     selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+)
+_EMAIL_SELECTOR = selector.TextSelector(
+    selector.TextSelectorConfig(
+        type=selector.TextSelectorType.EMAIL, autocomplete="username"
+    )
+)
+_PASSWORD_SELECTOR = selector.TextSelector(
+    selector.TextSelectorConfig(
+        type=selector.TextSelectorType.PASSWORD, autocomplete="current-password"
+    )
+)
+_CODE_SELECTOR = selector.TextSelector(
+    selector.TextSelectorConfig(autocomplete="one-time-code")
 )
 
 
@@ -68,6 +83,56 @@ async def _validate_refresh_token(hass, refresh_token: str) -> tuple[str | None,
         _LOGGER.exception("Unexpected error validating Glovo refresh token")
         return None, "cannot_connect"
     return token_json, None
+
+
+def _sign_in(
+    email: str, password: str
+) -> tuple[str | None, glovo.GlovoTwoFactorRequired | None, str | None]:
+    """Sign in with an email and a password (blocking).
+
+    Returns (token_json, two_factor, error_code): one of the three is set.
+    """
+    identity = glovo.new_identity()
+    methods = glovo.get_login_methods(email, identity)
+    if methods and "PASSWORD" not in methods:
+        return None, None, "no_password_login"
+    try:
+        return glovo.login(email, password, identity), None, None
+    except glovo.GlovoTwoFactorRequired as err:
+        return None, err, None
+    except glovo.GlovoApiError as err:
+        if err.status in (400, 401, 403):
+            return None, None, "invalid_auth"
+        return None, None, "cannot_connect"
+    except Exception:  # noqa: BLE001 - surface any failure as a flow error
+        _LOGGER.exception("Unexpected error signing in to Glovo")
+        return None, None, "cannot_connect"
+
+
+def _verify_code(
+    pending: glovo.GlovoTwoFactorRequired, code: str
+) -> tuple[str | None, str | None]:
+    """Finish a sign-in with the code (blocking). Returns (token_json, error_code)."""
+    try:
+        return (
+            glovo.verify_two_factor(pending.two_factor_token, code, pending.identity),
+            None,
+        )
+    except glovo.GlovoApiError as err:
+        if err.status in (400, 401, 403, 404, 422):
+            return None, "invalid_code"
+        return None, "cannot_connect"
+    except Exception:  # noqa: BLE001 - surface any failure as a flow error
+        _LOGGER.exception("Unexpected error verifying the Glovo code")
+        return None, "cannot_connect"
+
+
+def _start_code(pending: glovo.GlovoTwoFactorRequired) -> None:
+    """Ask Glovo to send the code (blocking); the sign-in may have sent it already."""
+    try:
+        glovo.start_two_factor(pending.two_factor_token, pending.identity)
+    except Exception:  # noqa: BLE001 - the code form is shown either way
+        _LOGGER.debug("Glovo did not start the verification", exc_info=True)
 
 
 def _is_legacy_unique_id(unique_id: str | None) -> bool:
@@ -168,56 +233,211 @@ class GlovoConfigFlow(_ValidatedTokenMixin, ConfigFlow, domain=DOMAIN):
         """Return the options flow handler."""
         return GlovoOptionsFlow()
 
+    # Set while a sign-in waits for the code Glovo sent to the account's phone.
+    _pending_code: glovo.GlovoTwoFactorRequired | None = None
+    _code_started = False
+    # What the user typed on the sign-in form, kept while the code is asked for.
+    _sign_in_input: dict[str, Any] | None = None
+    # The result of a sign-in, so that showing the form again does not sign in again.
+    _signed_in: tuple[tuple[str, str], str] | None = None
+    # An error to show on the sign-in form when it comes back after the code step.
+    _carry_error: str | None = None
+
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Handle the initial step."""
+        """Choose how to sign in."""
+        return self.async_show_menu(
+            step_id="user", menu_options=["password", "token"]
+        )
+
+    async def async_step_password(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Add an account with its email and password."""
+        errors: dict[str, str] = {}
+        if user_input is None and self._carry_error:
+            errors["base" if self._carry_error != "name_exists" else CONF_NAME] = (
+                self._carry_error
+            )
+            self._carry_error = None
+        if user_input is not None:
+            self._sign_in_input = user_input
+            result, error = await self._async_sign_in_with(user_input)
+            if result is not None:
+                return result
+            errors["base" if error != "name_exists" else CONF_NAME] = error or ""
+
+        user_input = user_input or self._sign_in_input or {}
+        return self.async_show_form(
+            step_id="password",
+            data_schema=vol.Schema(
+                {
+                    vol.Optional(CONF_NAME, default=user_input.get(CONF_NAME, "")): str,
+                    vol.Required(
+                        CONF_EMAIL, default=user_input.get(CONF_EMAIL, "")
+                    ): _EMAIL_SELECTOR,
+                    vol.Required(CONF_PASSWORD): _PASSWORD_SELECTOR,
+                    vol.Required(
+                        CONF_SCAN_INTERVAL,
+                        default=user_input.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
+                    ): _scan_interval_selector(),
+                }
+            ),
+            errors=errors,
+        )
+
+    async def _async_sign_in_with(
+        self, user_input: dict[str, Any]
+    ) -> tuple[ConfigFlowResult | None, str | None]:
+        """Sign in with the typed email and password and go on, or say what failed."""
+        email = user_input[CONF_EMAIL].strip()
+        password = user_input[CONF_PASSWORD]
+        if self._signed_in is not None and self._signed_in[0] == (email, password):
+            return await self._async_signed_in(self._signed_in[1])
+        token_json, pending, error = await self.hass.async_add_executor_job(
+            _sign_in, email, password
+        )
+        if pending is not None:
+            self._pending_code = pending
+            self._code_started = False
+            return await self.async_step_two_factor(), None
+        if error or token_json is None:
+            return None, error or "cannot_connect"
+        self._signed_in = ((email, password), token_json)
+        return await self._async_signed_in(token_json)
+
+    async def async_step_two_factor(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Ask for the code Glovo sent to the phone of the account."""
+        pending = self._pending_code
+        if pending is None:
+            return await self.async_step_user()
+        errors: dict[str, str] = {}
+        if user_input is None and not self._code_started:
+            self._code_started = True
+            await self.hass.async_add_executor_job(_start_code, pending)
+        if user_input is not None:
+            token_json, error = await self.hass.async_add_executor_job(
+                _verify_code, pending, user_input["code"].strip()
+            )
+            if error or token_json is None:
+                errors["base"] = error or "cannot_connect"
+            else:
+                typed = self._sign_in_input or {}
+                self._signed_in = (
+                    (typed.get(CONF_EMAIL, "").strip(), typed.get(CONF_PASSWORD, "")),
+                    token_json,
+                )
+                self._pending_code = None
+                result, error = await self._async_signed_in(token_json)
+                if result is not None:
+                    return result
+                self._carry_error = error or "cannot_connect"
+                return await self.async_step_password(None)
+        return self.async_show_form(
+            step_id="two_factor",
+            data_schema=vol.Schema({vol.Required("code"): _CODE_SELECTOR}),
+            errors=errors,
+        )
+
+    async def _async_signed_in(
+        self, token_json: str
+    ) -> tuple[ConfigFlowResult | None, str | None]:
+        """A sign-in worked: create the entry, or update the one being re-authenticated."""
+        typed = self._sign_in_input or {}
+        credentials = {
+            CONF_EMAIL: typed.get(CONF_EMAIL, "").strip(),
+            CONF_PASSWORD: typed.get(CONF_PASSWORD, ""),
+        }
+        if self.source == SOURCE_REAUTH:
+            entry = self._get_reauth_entry()
+            unique_id, error = _check_entry_account(self.hass, entry, token_json)
+            if error:
+                return None, error
+            kwargs: dict[str, Any] = {"unique_id": unique_id} if unique_id else {}
+            return (
+                self.async_update_reload_and_abort(
+                    entry,
+                    data={**entry.data, CONF_TOKEN: token_json, **credentials},
+                    **kwargs,
+                ),
+                None,
+            )
+        return await self._async_create_account(
+            token_json,
+            typed,
+            extra=credentials,
+        )
+
+    async def _async_create_account(
+        self,
+        token_json: str,
+        user_input: dict[str, Any],
+        extra: dict[str, Any],
+        remember: Callable[[str], None] | None = None,
+    ) -> tuple[ConfigFlowResult | None, str | None]:
+        """Create the entry for a signed-in account, one per Glovo account."""
+        account_id = glovo.get_account_id(token_json)
+        if account_id is None:
+            return None, "cannot_identify_account"
+        # Dedupe on the account first, so re-adding an account never reports a
+        # misleading name clash.
+        await self.async_set_unique_id(account_id)
+        self._abort_if_unique_id_configured()
+        # Blank name -> tie it to the account, e.g. "Glovo (jane.doe)" or "Glovo 69769802".
+        name = (user_input.get(CONF_NAME) or "").strip()
+        if not name:
+            name, token_json = await _default_account_name(
+                self.hass, token_json, account_id
+            )
+            # The profile lookup may have rotated the token again.
+            if remember is not None:
+                remember(token_json)
+        if name.casefold() in {
+            e.title.casefold() for e in self.hass.config_entries.async_entries(DOMAIN)
+        }:
+            return None, "name_exists"
+        return (
+            self.async_create_entry(
+                title=name,
+                data={CONF_TOKEN: token_json, **extra},
+                options={
+                    CONF_SCAN_INTERVAL: int(
+                        user_input.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
+                    ),
+                },
+            ),
+            None,
+        )
+
+    async def async_step_token(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Add an account with a refresh token copied from glovoapp.com."""
         errors: dict[str, str] = {}
         if user_input is not None:
             token_json, error = await self._async_validate_token(
                 user_input[CONF_REFRESH_TOKEN]
             )
-            if error:
-                errors["base"] = error
+            if error or token_json is None:
+                errors["base"] = error or "cannot_connect"
             else:
-                # One entry per Glovo account; dedupe on the account id.
-                account_id = glovo.get_account_id(token_json)
-                if account_id is None:
-                    errors["base"] = "cannot_identify_account"
-                else:
-                    # Dedupe on the account first, so re-adding an account never
-                    # reports a misleading name clash.
-                    await self.async_set_unique_id(account_id)
-                    self._abort_if_unique_id_configured()
-                    # Blank name -> tie it to the account, e.g.
-                    # "Glovo (jane.doe)" or "Glovo 69769802".
-                    name = (user_input.get(CONF_NAME) or "").strip()
-                    if not name:
-                        name, token_json = await _default_account_name(
-                            self.hass, token_json, account_id
-                        )
-                        # The profile lookup may have rotated the token again.
-                        self._remember_token_json(
-                            user_input[CONF_REFRESH_TOKEN], token_json
-                        )
-                    if name.casefold() in {
-                        e.title.casefold()
-                        for e in self.hass.config_entries.async_entries(DOMAIN)
-                    }:
-                        errors[CONF_NAME] = "name_exists"
-                    else:
-                        return self.async_create_entry(
-                            title=name,
-                            data={CONF_TOKEN: token_json},
-                            options={
-                                CONF_SCAN_INTERVAL: int(
-                                    user_input[CONF_SCAN_INTERVAL]
-                                ),
-                            },
-                        )
+                result, error = await self._async_create_account(
+                    token_json,
+                    user_input,
+                    extra={},
+                    remember=lambda new: self._remember_token_json(
+                        user_input[CONF_REFRESH_TOKEN], new
+                    ),
+                )
+                if result is not None:
+                    return result
+                errors["base" if error != "name_exists" else CONF_NAME] = error or ""
 
         return self.async_show_form(
-            step_id="user",
+            step_id="token",
             data_schema=vol.Schema(
                 {
                     vol.Optional(CONF_NAME): str,
@@ -234,7 +454,29 @@ class GlovoConfigFlow(_ValidatedTokenMixin, ConfigFlow, domain=DOMAIN):
         self, entry_data: Mapping[str, Any]
     ) -> ConfigFlowResult:
         """Handle re-authentication when the token gets rejected."""
+        if entry_data.get(CONF_EMAIL):
+            return await self.async_step_reauth_password()
         return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_password(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Ask for the password again; the email is the one the entry signed in with."""
+        entry = self._get_reauth_entry()
+        email = entry.data.get(CONF_EMAIL, "")
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            self._sign_in_input = {**user_input, CONF_EMAIL: email}
+            result, error = await self._async_sign_in_with(self._sign_in_input)
+            if result is not None:
+                return result
+            errors["base"] = error or "cannot_connect"
+        return self.async_show_form(
+            step_id="reauth_password",
+            data_schema=vol.Schema({vol.Required(CONF_PASSWORD): _PASSWORD_SELECTOR}),
+            description_placeholders={"email": email},
+            errors=errors,
+        )
 
     async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None

@@ -139,6 +139,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from collections.abc import Callable
@@ -146,6 +147,15 @@ from typing import Any, Literal
 
 API_URL = "https://api.glovoapp.com"
 DEFAULT_REFRESH_MARGIN_SEC = 60
+# Newer tokens are prefixed "dh:" (the JWT follows). The prefix is part of the token and is
+# sent as is in the Authorization header, but it must be removed to read the claims.
+TOKEN_PREFIX = "dh:"
+# What the website identifies itself as. A session started with a device identity (see
+# new_identity) sends the same headers as the website does.
+WEB_CLIENT_VERSION = "v1.3128.1"
+WEB_API_VERSION = "14"
+# One id for the whole run of the process, like the website's id for a browser session.
+_SESSION_ID = str(uuid.uuid4())
 TrackingOrigin = Literal["ORDER_TRACKING", "ORDER_DETAILS"]
 TERMINAL_TRACKING_STEPS = frozenset({"DELIVERED", "CANCELED", "CANCELLED"})
 TRACKABLE_STEPS = frozenset({"SCHEDULED", "IN_PROGRESS"})
@@ -334,6 +344,7 @@ class GlovoApiError(RuntimeError):
 
 
 def _decode_jwt_payload(token: str) -> dict[str, Any]:
+    token = token.removeprefix(TOKEN_PREFIX)
     payload_b64 = token.split(".")[1]
     padding = "=" * (-len(payload_b64) % 4)
     return json.loads(base64.urlsafe_b64decode(payload_b64 + padding))
@@ -344,21 +355,28 @@ def _access_token_expires_at(access_token: str) -> int:
 
 
 def get_account_id(token_json: str) -> str | None:
-    """Return the Glovo account id (`userId`) from the stored refresh token.
+    """Return the Glovo account id (`userId`) from the stored tokens.
 
     The refresh token is a JWT whose `payload` claim is a JSON string such as
     '{"userId": 123, "deviceId": 456, "grantType": "PASSWORD"}'. Only `userId`
     is used: it stays the same across logins, `deviceId` does not. Returns None
     when the id cannot be read.
     """
+    state = parse_token_json(token_json)
     try:
-        token = parse_token_json(token_json).get("refresh_token")
+        token = state.get("refresh_token")
         if not isinstance(token, str):
             return None
         inner = json.loads(_decode_jwt_payload(token)["payload"])
         user_id = inner.get("userId")
     except (KeyError, ValueError, IndexError, AttributeError, RuntimeError):
-        return None
+        user_id = None
+    if not user_id:
+        # A "dh:" refresh token is opaque; the access token's `sub` is the same account id.
+        try:
+            user_id = _decode_jwt_payload(state["access_token"]).get("sub")
+        except (KeyError, ValueError, IndexError, AttributeError, TypeError):
+            return None
     return str(user_id) if user_id else None
 
 
@@ -394,10 +412,12 @@ def _request_json(
     *,
     access_token: str | None = None,
     body: dict[str, Any] | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> Any:
     headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
+        **(extra_headers or {}),
     }
     if access_token:
         headers["Authorization"] = access_token
@@ -418,17 +438,38 @@ def _request_json(
         raise GlovoApiError(exc.code, payload) from exc
 
 
-def refresh_access_token(refresh_token: str) -> tuple[str, str, int]:
+def refresh_access_token(
+    refresh_token: str, headers: dict[str, str] | None = None
+) -> tuple[str, str, int]:
     data = _request_json(
         "POST",
         f"{API_URL}/oauth/refresh",
         body={"refreshToken": refresh_token},
+        extra_headers=headers,
     )
-    access_token = data.get("accessToken")
-    new_refresh_token = data.get("refreshToken")
+    return _credentials_from_response(data)
+
+
+def _credentials_from_response(data: Any) -> tuple[str, str, int]:
+    """Read (access token, refresh token, expiry) from a token response.
+
+    /oauth/refresh and the second factor answer with the credentials themselves;
+    /oauth/token nests them under `access`.
+    """
+    if isinstance(data, dict) and isinstance(data.get("access"), dict):
+        data = data["access"]
+    access_token = data.get("accessToken") if isinstance(data, dict) else None
+    new_refresh_token = data.get("refreshToken") if isinstance(data, dict) else None
     if not access_token or not new_refresh_token:
-        raise RuntimeError(f"Unexpected refresh response: {data}")
-    return access_token, new_refresh_token, _access_token_expires_at(access_token)
+        raise RuntimeError("Unexpected token response from Glovo")
+    try:
+        expires_at = _access_token_expires_at(access_token)
+    except (KeyError, ValueError, IndexError):
+        expires_in = data.get("expiresIn")
+        if not isinstance(expires_in, int | float):
+            raise RuntimeError("Glovo's access token has no expiry") from None
+        expires_at = int(time.time() + expires_in)
+    return access_token, new_refresh_token, expires_at
 
 
 def build_token_json(refresh_token: str) -> str:
@@ -446,6 +487,143 @@ def build_token_json(refresh_token: str) -> str:
             "expires_at": expires_at,
         }
     )
+
+
+# --- Signing in with an email and a password ---------------------------------
+#
+# The website signs in with POST /oauth/token {"grantType":"password","username","password"}
+# and gets {"access": {"accessToken", "tokenType", "expiresIn", "refreshToken"}}. The access
+# token (about 20 minutes) is sent as the Authorization header as is, without "Bearer".
+# A new device may be asked for a second factor instead: the answer then holds
+# {"twoFactor": {"twoFactorToken": ...}}, which POST /oauth/2fa/phone_verification/validate
+# {"twoFactorToken", "code"} turns into the same credentials.
+#
+# The website sends a set of Glovo-* headers with every request, among them a stable id of the
+# device. A session started here gets an identity of its own (new_identity), kept in the token
+# JSON and sent the same way when the tokens are refreshed and used.
+
+
+class GlovoTwoFactorRequired(RuntimeError):
+    """Glovo wants a code sent to the account's phone before it issues a token."""
+
+    def __init__(self, two_factor_token: str, identity: dict[str, str]):
+        self.two_factor_token = two_factor_token
+        self.identity = identity
+        super().__init__("Glovo asked for a verification code")
+
+
+def new_identity() -> dict[str, str]:
+    """A device identity for a session of our own, like the website makes for a browser."""
+    return {
+        "device_urn": f"glv:device:{uuid.uuid4()}",
+        "client_id": str(uuid.uuid4()),
+    }
+
+
+def identity_of(state: dict[str, Any]) -> dict[str, str]:
+    """The identity kept in a token state; empty for a token pasted from the website."""
+    return {
+        key: state[key]
+        for key in ("device_urn", "client_id")
+        if isinstance(state.get(key), str) and state[key]
+    }
+
+
+def client_headers(state: dict[str, Any]) -> dict[str, str]:
+    """The headers the website sends, for a session that has an identity (else none)."""
+    identity = identity_of(state)
+    if "device_urn" not in identity:
+        return {}
+    headers = {
+        "Glovo-Api-Version": WEB_API_VERSION,
+        "Glovo-App-Type": "customer",
+        "Glovo-App-Platform": "web",
+        "Glovo-App-Context": "web",
+        "Glovo-App-Development-State": "prod",
+        "Glovo-App-Version": WEB_CLIENT_VERSION,
+        "Glovo-Client-Info": f"web-customer-web-react/{WEB_CLIENT_VERSION} project:customer-web",
+        "Glovo-Language-Code": "en",
+        "Glovo-Device-Urn": identity["device_urn"],
+        "Glovo-Dynamic-Session-Id": _SESSION_ID,
+        "Glovo-Perseus-Session-Id": _SESSION_ID,
+        "Glovo-Request-Id": str(uuid.uuid4()),
+    }
+    if "client_id" in identity:
+        headers["Glovo-Perseus-Client-Id"] = identity["client_id"]
+    return headers
+
+
+def get_login_methods(email: str, identity: dict[str, str] | None = None) -> list[str] | None:
+    """The ways this email can sign in, e.g. ["GOOGLE", "PASSWORD"]; None when unknown."""
+    headers = client_headers(identity or {})
+    try:
+        data = _request_json(
+            "GET",
+            f"{API_URL}/v3/customers/auth/{urllib.parse.quote(email, safe='')}/methods",
+            extra_headers=headers,
+        )
+        methods = data["data"]["authenticationMethods"]
+    except (GlovoApiError, KeyError, TypeError, OSError):
+        return None
+    return [m for m in methods if isinstance(m, str)] if isinstance(methods, list) else None
+
+
+def _token_json_from_credentials(data: Any, identity: dict[str, str]) -> str:
+    access_token, refresh_token, expires_at = _credentials_from_response(data)
+    return dump_token_json(
+        {
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "expires_at": expires_at,
+            **identity,
+        }
+    )
+
+
+def login(
+    email: str, password: str, identity: dict[str, str] | None = None
+) -> str:
+    """Sign in with an email and a password and return the token JSON.
+
+    Keep `identity` (see identity_of) from an earlier sign-in of the same account to sign in as
+    the same device. Raises GlovoApiError when Glovo refuses, and GlovoTwoFactorRequired when
+    it wants a code first.
+    """
+    identity = identity or new_identity()
+    data = _request_json(
+        "POST",
+        f"{API_URL}/oauth/token",
+        body={"grantType": "password", "username": email, "password": password},
+        extra_headers=client_headers(identity),
+    )
+    if isinstance(data, dict) and isinstance(data.get("access"), dict):
+        return _token_json_from_credentials(data, identity)
+    two_factor = data.get("twoFactor") if isinstance(data, dict) else None
+    token = two_factor.get("twoFactorToken") if isinstance(two_factor, dict) else None
+    if isinstance(token, str) and token:
+        raise GlovoTwoFactorRequired(token, identity)
+    raise RuntimeError("Unexpected sign-in response from Glovo")
+
+
+def start_two_factor(two_factor_token: str, identity: dict[str, str]) -> None:
+    """Ask Glovo to send the verification code."""
+    _request_json(
+        "POST",
+        f"{API_URL}/oauth/2fa/phone_verification/start",
+        body={"twoFactorToken": two_factor_token},
+        extra_headers=client_headers(identity),
+    )
+
+
+def verify_two_factor(two_factor_token: str, code: str, identity: dict[str, str]) -> str:
+    """Finish a sign-in that asked for a code and return the token JSON."""
+    data = _request_json(
+        "POST",
+        f"{API_URL}/oauth/2fa/phone_verification/validate",
+        body={"twoFactorToken": two_factor_token, "code": code},
+        extra_headers=client_headers(identity),
+    )
+    return _token_json_from_credentials(data, identity)
 
 
 def ensure_access_token(
@@ -479,11 +657,14 @@ def ensure_access_token(
             "Refresh token is required in token JSON under key 'refresh_token'"
         )
 
-    access_token, new_refresh_token, new_expires_at = refresh_access_token(refresh_token)
+    access_token, new_refresh_token, new_expires_at = refresh_access_token(
+        refresh_token, client_headers(state)
+    )
     state = {
         "access_token": access_token,
         "refresh_token": new_refresh_token,
         "expires_at": new_expires_at,
+        **identity_of(state),
     }
     return access_token, dump_token_json(state)
 
@@ -502,7 +683,15 @@ def _authed_get(
     url = f"{API_URL}{path}"
     if query:
         url = f"{url}?{urllib.parse.urlencode(query)}"
-    return _request_json("GET", url, access_token=access_token), token_json
+    return (
+        _request_json(
+            "GET",
+            url,
+            access_token=access_token,
+            extra_headers=client_headers(parse_token_json(token_json)),
+        ),
+        token_json,
+    )
 
 
 def get_profile_email(
