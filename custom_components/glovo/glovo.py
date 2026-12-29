@@ -155,10 +155,11 @@ DEFAULT_REFRESH_MARGIN_SEC = 60
 TOKEN_PREFIX = "dh:"
 # What the website identifies itself as. A session started with a device identity (see
 # new_identity) sends the same headers as the website does.
-WEB_CLIENT_VERSION = "v1.3128.1"
+WEB_CLIENT_VERSION = "v1.3128.2"
 WEB_API_VERSION = "14"
 # One id for the whole run of the process, like the website's id for a browser session.
 _SESSION_ID = str(uuid.uuid4())
+_SESSION_STARTED_MS = str(int(time.time() * 1000))
 TrackingOrigin = Literal["ORDER_TRACKING", "ORDER_DETAILS"]
 TERMINAL_TRACKING_STEPS = frozenset({"DELIVERED", "CANCELED", "CANCELLED"})
 TRACKABLE_STEPS = frozenset({"SCHEDULED", "IN_PROGRESS"})
@@ -583,6 +584,14 @@ def _web_headers(identity: dict[str, str]) -> dict[str, str]:
         "Glovo-Dynamic-Session-Id": _SESSION_ID,
         "Glovo-Perseus-Session-Id": _SESSION_ID,
         "Glovo-Request-Id": str(uuid.uuid4()),
+        # The rest is what the website sends with every call (seen while signing in with a
+        # browser). Signing in without them was answered with a bare "403 Forbidden".
+        "Glovo-Perseus-Consent": "essential",
+        "Glovo-Perseus-Session-Timestamp": _SESSION_STARTED_MS,
+        "Glovo-Request-TTL": "7500",
+        "Glovo-Delivery-Location-Timestamp": str(int(time.time() * 1000)),
+        "Glovo-Delivery-Location-Accuracy": "0",
+        "Accept-Language": "en",
     }
     if "device_urn" in identity:
         headers["Glovo-Device-Urn"] = identity["device_urn"]
