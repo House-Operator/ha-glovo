@@ -132,6 +132,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import logging
 import math
 import re
 import sys
@@ -144,6 +145,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from collections.abc import Callable
 from typing import Any, Literal
+
+_LOGGER = logging.getLogger(__name__)
 
 API_URL = "https://api.glovoapp.com"
 DEFAULT_REFRESH_MARGIN_SEC = 60
@@ -513,11 +516,40 @@ class GlovoTwoFactorRequired(RuntimeError):
 
 
 def new_identity() -> dict[str, str]:
-    """A device identity for a session of our own, like the website makes for a browser."""
-    return {
-        "device_urn": f"glv:device:{uuid.uuid4()}",
-        "client_id": str(uuid.uuid4()),
-    }
+    """A device identity for a session of our own, like the website makes for a browser.
+
+    The website asks Glovo for the device id (POST /identity/v4/devices with fingerprints of
+    the browser) and keeps what it is given. This does the same with a made-up fingerprint.
+    When Glovo does not hand one out, an id of our own is used and the sign-in is tried with it.
+    """
+    client_id = str(uuid.uuid4())
+    try:
+        data = _request_json(
+            "POST",
+            f"{API_URL}/identity/v4/devices",
+            body={
+                "fingerprints": [{"provider": "ThumbmarkJS", "fingerprint": uuid.uuid4().hex}]
+            },
+            extra_headers=_web_headers({"client_id": client_id}),
+        )
+        urn = data.get("urn") if isinstance(data, dict) else None
+        if isinstance(urn, str) and urn:
+            return {"device_urn": urn, "client_id": client_id}
+        _LOGGER.warning("Glovo gave no device id (answer has: %s)", sorted(data or {}))
+    except GlovoApiError as err:
+        _LOGGER.warning("Glovo did not register the device: %s", describe_error(err))
+    except OSError as err:
+        _LOGGER.warning("Could not register the device with Glovo: %s", err)
+    return {"device_urn": f"glv:device:{uuid.uuid4()}", "client_id": client_id}
+
+
+def describe_error(err: GlovoApiError) -> str:
+    """What Glovo answered, in a line short enough to show or log (never a credential)."""
+    body = err.body
+    if not isinstance(body, str):
+        body = json.dumps(body, ensure_ascii=False)
+    body = " ".join(body.split())
+    return f"HTTP {err.status}" + (f" {body[:160]}" if body else "")
 
 
 def identity_of(state: dict[str, Any]) -> dict[str, str]:
@@ -534,6 +566,11 @@ def client_headers(state: dict[str, Any]) -> dict[str, str]:
     identity = identity_of(state)
     if "device_urn" not in identity:
         return {}
+    return _web_headers(identity)
+
+
+def _web_headers(identity: dict[str, str]) -> dict[str, str]:
+    """The headers of the website for an identity (the device id once it has one)."""
     headers = {
         "Glovo-Api-Version": WEB_API_VERSION,
         "Glovo-App-Type": "customer",
@@ -543,11 +580,12 @@ def client_headers(state: dict[str, Any]) -> dict[str, str]:
         "Glovo-App-Version": WEB_CLIENT_VERSION,
         "Glovo-Client-Info": f"web-customer-web-react/{WEB_CLIENT_VERSION} project:customer-web",
         "Glovo-Language-Code": "en",
-        "Glovo-Device-Urn": identity["device_urn"],
         "Glovo-Dynamic-Session-Id": _SESSION_ID,
         "Glovo-Perseus-Session-Id": _SESSION_ID,
         "Glovo-Request-Id": str(uuid.uuid4()),
     }
+    if "device_urn" in identity:
+        headers["Glovo-Device-Urn"] = identity["device_urn"]
     if "client_id" in identity:
         headers["Glovo-Perseus-Client-Id"] = identity["client_id"]
     return headers

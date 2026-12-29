@@ -87,26 +87,29 @@ async def _validate_refresh_token(hass, refresh_token: str) -> tuple[str | None,
 
 def _sign_in(
     email: str, password: str
-) -> tuple[str | None, glovo.GlovoTwoFactorRequired | None, str | None]:
+) -> tuple[str | None, glovo.GlovoTwoFactorRequired | None, str | None, str]:
     """Sign in with an email and a password (blocking).
 
-    Returns (token_json, two_factor, error_code): one of the three is set.
+    Returns (token_json, two_factor, error_code, detail): one of the first three is set, and
+    the detail says what Glovo answered when it refused.
     """
     identity = glovo.new_identity()
     methods = glovo.get_login_methods(email, identity)
     if methods and "PASSWORD" not in methods:
-        return None, None, "no_password_login"
+        return None, None, "no_password_login", ""
     try:
-        return glovo.login(email, password, identity), None, None
+        return glovo.login(email, password, identity), None, None, ""
     except glovo.GlovoTwoFactorRequired as err:
-        return None, err, None
+        return None, err, None, ""
     except glovo.GlovoApiError as err:
+        detail = glovo.describe_error(err)
+        _LOGGER.warning("Glovo refused the sign-in: %s", detail)
         if err.status in (400, 401, 403):
-            return None, None, "invalid_auth"
-        return None, None, "cannot_connect"
+            return None, None, "sign_in_refused", detail
+        return None, None, "cannot_connect", detail
     except Exception:  # noqa: BLE001 - surface any failure as a flow error
         _LOGGER.exception("Unexpected error signing in to Glovo")
-        return None, None, "cannot_connect"
+        return None, None, "cannot_connect", ""
 
 
 def _verify_code(
@@ -246,6 +249,8 @@ class GlovoConfigFlow(_ValidatedTokenMixin, ConfigFlow, domain=DOMAIN):
     _signed_in: tuple[tuple[str, str], str] | None = None
     # An error to show on the sign-in form when it comes back after the code step.
     _carry_error: str | None = None
+    # What Glovo answered when it refused the sign-in, to show with the error.
+    _detail = ""
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -288,6 +293,7 @@ class GlovoConfigFlow(_ValidatedTokenMixin, ConfigFlow, domain=DOMAIN):
                     ): _scan_interval_selector(),
                 }
             ),
+            description_placeholders={"detail": self._detail},
             errors=errors,
         )
 
@@ -299,7 +305,7 @@ class GlovoConfigFlow(_ValidatedTokenMixin, ConfigFlow, domain=DOMAIN):
         password = user_input[CONF_PASSWORD]
         if self._signed_in is not None and self._signed_in[0] == (email, password):
             return await self._async_signed_in(self._signed_in[1])
-        token_json, pending, error = await self.hass.async_add_executor_job(
+        token_json, pending, error, self._detail = await self.hass.async_add_executor_job(
             _sign_in, email, password
         )
         if pending is not None:
@@ -343,6 +349,7 @@ class GlovoConfigFlow(_ValidatedTokenMixin, ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="two_factor",
             data_schema=vol.Schema({vol.Required("code"): _CODE_SELECTOR}),
+            description_placeholders={"detail": ""},
             errors=errors,
         )
 
@@ -478,7 +485,7 @@ class GlovoConfigFlow(_ValidatedTokenMixin, ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="reauth_password",
             data_schema=vol.Schema({vol.Required(CONF_PASSWORD): _PASSWORD_SELECTOR}),
-            description_placeholders={"email": email},
+            description_placeholders={"email": email, "detail": self._detail},
             errors=errors,
         )
 

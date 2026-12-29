@@ -3,10 +3,43 @@
     "step": {
       "user": {
         "title": "Glovo",
-        "description": "Paste the refresh token from glovoapp.com (localStorage key `glovo_refresh_token`).",
+        "description": "How do you want to sign in?",
+        "menu_options": {
+          "password": "Email and password",
+          "token": "Refresh token from glovoapp.com"
+        }
+      },
+      "password": {
+        "title": "Sign in to Glovo",
+        "description": "Sign in with the email and password of your Glovo account. The password is stored in Home Assistant so the integration can sign in again when Glovo ends the session. Leave the account name empty to name the entry after your Glovo account.",
         "data": {
+          "name": "Account name (optional)",
+          "email": "Email",
+          "password": "Password",
+          "scan_interval": "Update interval (seconds)"
+        }
+      },
+      "two_factor": {
+        "title": "Verification code",
+        "description": "Glovo sent a code to the phone number of this account. Enter it here.",
+        "data": {
+          "code": "Code"
+        }
+      },
+      "token": {
+        "title": "Glovo",
+        "description": "Paste the refresh token from glovoapp.com (localStorage key `glovo_refresh_token`). Leave the account name empty to name the entry after your Glovo account.",
+        "data": {
+          "name": "Account name (optional)",
           "refresh_token": "Refresh token",
           "scan_interval": "Update interval (seconds)"
+        }
+      },
+      "reauth_password": {
+        "title": "Re-authenticate Glovo",
+        "description": "Glovo rejected the stored sign-in. Enter the password of {email} again.",
+        "data": {
+          "password": "Password"
         }
       },
       "reauth_confirm": {
@@ -18,11 +51,19 @@
       }
     },
     "error": {
-      "invalid_auth": "Invalid refresh token.",
-      "cannot_connect": "Failed to connect to Glovo."
+      "invalid_auth": "Invalid email, password or refresh token.",
+      "sign_in_refused": "Glovo refused the sign-in ({detail}). Check the email and password.",
+      "invalid_code": "Glovo did not accept this code.",
+      "no_password_login": "This email has no password on Glovo (it signs in with Google). Use the refresh token instead.",
+      "unsupported_token_format": "This token starts with \"dh:\", which cannot be pasted. Choose \"Email and password\" instead.",
+      "cannot_connect": "Failed to connect to Glovo.",
+      "cannot_identify_account": "Could not determine the Glovo account from this token.",
+      "wrong_account": "This sign-in belongs to a different Glovo account.",
+      "account_in_use": "This Glovo account is already configured in another entry.",
+      "name_exists": "An account with this name already exists."
     },
     "abort": {
-      "single_instance_allowed": "Glovo is already configured.",
+      "already_configured": "This Glovo account is already configured.",
       "reauth_successful": "Re-authentication was successful."
     }
   },
@@ -39,7 +80,11 @@
     },
     "error": {
       "invalid_auth": "Invalid refresh token.",
-      "cannot_connect": "Failed to connect to Glovo."
+      "unsupported_token_format": "This token starts with \"dh:\", which cannot be pasted.",
+      "cannot_connect": "Failed to connect to Glovo.",
+      "cannot_identify_account": "Could not determine the Glovo account from this token.",
+      "wrong_account": "This token belongs to a different Glovo account.",
+      "account_in_use": "This Glovo account is already configured in another entry."
     }
   },
   "entity": {
@@ -55,7 +100,7 @@
           "on_the_way": "Courier on the way to you",
           "arriving": "Courier arriving at your location",
           "delivered": "Delivered",
-          "canceled": "Cancelled",
+          "canceled": "Canceled",
           "unknown": "Unknown"
         }
       },
@@ -65,7 +110,7 @@
           "scheduled": "Scheduled",
           "in_progress": "In progress",
           "delivered": "Delivered",
-          "canceled": "Cancelled"
+          "canceled": "Canceled"
         }
       },
       "store_name": { "name": "Store" },
@@ -112,7 +157,7 @@
       "on_the_way": "Order status becomes courier on the way to you",
       "arriving": "Order status becomes courier arriving at your location",
       "delivered": "Order status becomes delivered",
-      "canceled": "Order status becomes cancelled"
+      "canceled": "Order status becomes canceled"
     }
   }
 }

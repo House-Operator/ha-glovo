@@ -52,6 +52,7 @@
     },
     "error": {
       "invalid_auth": "Invalid email, password or refresh token.",
+      "sign_in_refused": "Glovo refused the sign-in ({detail}). Check the email and password.",
       "invalid_code": "Glovo did not accept this code.",
       "no_password_login": "This email has no password on Glovo (it signs in with Google). Use the refresh token instead.",
       "unsupported_token_format": "This token starts with \"dh:\", which cannot be pasted. Choose \"Email and password\" instead.",
