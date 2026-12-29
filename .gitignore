@@ -11,3 +11,7 @@ venv/
 # Local API dumps and the personal refresh/access token used during development.
 # They contain real account data (addresses, order history) and secrets.
 tests/
+
+# Recordings of glovoapp.com hold live tokens: never commit them.
+*.har
+*recording.json
