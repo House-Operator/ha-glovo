@@ -11,7 +11,10 @@ from custom_components.glovo import glovo
 
 from .conftest import credentials, jwt, make_access_token, token_json
 
-IDENTITY = {"device_urn": "glv:device:11111111-1111-1111-1111-111111111111", "client_id": "cid"}
+IDENTITY = {
+    "device_urn": "glv:device:11111111-1111-1111-1111-111111111111",
+    "client_id": "cid",
+}
 
 
 def _request(response):
@@ -96,7 +99,10 @@ def test_the_code_finishes_the_sign_in() -> None:
         "POST",
         "https://api.glovoapp.com/oauth/2fa/phone_verification/validate",
     )
-    assert request.call_args.kwargs["body"] == {"twoFactorToken": "2fa-token", "code": "123456"}
+    assert request.call_args.kwargs["body"] == {
+        "twoFactorToken": "2fa-token",
+        "code": "123456",
+    }
     state = glovo.parse_token_json(result)
     assert state["refresh_token"] == "dh:opaque.refresh.token"
     assert glovo.identity_of(state) == IDENTITY
@@ -116,7 +122,9 @@ def test_the_login_methods_are_asked_with_the_email_quoted() -> None:
         methods = glovo.get_login_methods("jane+x@example.com", IDENTITY)
 
     assert methods == ["GOOGLE", "PASSWORD"]
-    assert request.call_args.args[1].endswith("/v3/customers/auth/jane%2Bx%40example.com/methods")
+    assert request.call_args.args[1].endswith(
+        "/v3/customers/auth/jane%2Bx%40example.com/methods"
+    )
 
 
 def test_unknown_login_methods_are_none() -> None:
@@ -138,7 +146,9 @@ def test_every_request_has_an_id_of_its_own() -> None:
     assert first != second
 
 
-def test_the_account_id_is_in_the_access_token_when_the_refresh_token_is_opaque() -> None:
+def test_the_account_id_is_in_the_access_token_when_the_refresh_token_is_opaque() -> (
+    None
+):
     state = glovo.dump_token_json(
         {"access_token": make_access_token(sub="777"), "refresh_token": "dh:opaque.x.y"}
     )
@@ -185,7 +195,10 @@ def test_a_refresh_keeps_the_identity_and_sends_its_headers() -> None:
     assert access == state["access_token"]
     assert request.call_args.args == ("POST", "https://api.glovoapp.com/oauth/refresh")
     assert request.call_args.kwargs["body"] == {"refreshToken": "dh:old"}
-    assert request.call_args.kwargs["extra_headers"]["Glovo-Device-Urn"] == IDENTITY["device_urn"]
+    assert (
+        request.call_args.kwargs["extra_headers"]["Glovo-Device-Urn"]
+        == IDENTITY["device_urn"]
+    )
 
 
 def test_a_pasted_token_is_refreshed_as_before() -> None:
@@ -207,3 +220,53 @@ def test_the_access_token_is_sent_as_is_with_the_headers() -> None:
     kwargs = request.call_args.kwargs
     assert kwargs["access_token"].startswith("dh:")
     assert kwargs["extra_headers"]["Glovo-Device-Urn"] == IDENTITY["device_urn"]
+
+
+def test_a_new_identity_is_the_device_glovo_registers() -> None:
+    with _request({"urn": "glv:device:from-glovo", "other": 1}) as request:
+        identity = glovo.new_identity()
+
+    assert identity["device_urn"] == "glv:device:from-glovo"
+    assert identity["client_id"]
+    assert request.call_args.args == (
+        "POST",
+        "https://api.glovoapp.com/identity/v4/devices",
+    )
+    sent = request.call_args.kwargs["body"]["fingerprints"]
+    assert sent[0]["provider"] == "ThumbmarkJS"
+    assert len(sent[0]["fingerprint"]) == 32
+    # The device does not exist yet, so no device id is sent with the request.
+    assert "Glovo-Device-Urn" not in request.call_args.kwargs["extra_headers"]
+    assert (
+        request.call_args.kwargs["extra_headers"]["Glovo-Perseus-Client-Id"]
+        == (identity["client_id"])
+    )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [glovo.GlovoApiError(400, {"code": "x"}), OSError("down")],
+)
+def test_an_identity_of_our_own_is_used_when_glovo_does_not_register_one(
+    failure,
+) -> None:
+    with patch.object(glovo, "_request_json", side_effect=failure):
+        identity = glovo.new_identity()
+
+    assert identity["device_urn"].startswith("glv:device:")
+
+
+def test_an_answer_without_a_device_id_falls_back_too() -> None:
+    with _request({"nothing": "here"}):
+        identity = glovo.new_identity()
+
+    assert identity["device_urn"].startswith("glv:device:")
+
+
+def test_an_error_is_described_in_a_short_line() -> None:
+    assert glovo.describe_error(glovo.GlovoApiError(403, {"error": "nope"})) == (
+        'HTTP 403 {"error": "nope"}'
+    )
+    long = glovo.describe_error(glovo.GlovoApiError(403, "<html>" + "x" * 5000))
+    assert len(long) < 200
+    assert glovo.describe_error(glovo.GlovoApiError(500, "")) == "HTTP 500"

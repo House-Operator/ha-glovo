@@ -34,7 +34,9 @@ def make_access_token(sub: str = "4242", ttl: int = 1200, prefix: str = "dh:") -
     return prefix + jwt({"sub": sub, "iat": now, "exp": now + ttl})
 
 
-def credentials(sub: str = "4242", refresh: str = "dh:opaque.refresh.token") -> dict[str, Any]:
+def credentials(
+    sub: str = "4242", refresh: str = "dh:opaque.refresh.token"
+) -> dict[str, Any]:
     """What /oauth/token has under "access", and what /oauth/refresh answers."""
     return {
         "accessToken": make_access_token(sub),

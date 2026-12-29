@@ -14,7 +14,10 @@ from custom_components.glovo.const import CONF_SCAN_INTERVAL, CONF_TOKEN, DOMAIN
 
 from .conftest import token_json
 
-IDENTITY = {"device_urn": "glv:device:33333333-3333-3333-3333-333333333333", "client_id": "cid"}
+IDENTITY = {
+    "device_urn": "glv:device:33333333-3333-3333-3333-333333333333",
+    "client_id": "cid",
+}
 
 
 def _entry(**data: str) -> MockConfigEntry:
@@ -46,7 +49,9 @@ async def _setup(hass: HomeAssistant, entry: MockConfigEntry) -> None:
     await hass.async_block_till_done()
 
 
-async def test_rejected_tokens_are_replaced_by_signing_in_again(hass: HomeAssistant) -> None:
+async def test_rejected_tokens_are_replaced_by_signing_in_again(
+    hass: HomeAssistant,
+) -> None:
     entry = _entry(**{CONF_EMAIL: "jane@example.com", CONF_PASSWORD: "pw"})
     fetch, calls = _rejected_once()
     fresh = token_json(sub="4242", **IDENTITY)
@@ -69,7 +74,9 @@ async def test_without_a_password_a_rejection_starts_reauthentication(
     entry = _entry()
     with (
         patch.object(
-            glovo, "get_last_active_order_summary", side_effect=glovo.GlovoApiError(401, {})
+            glovo,
+            "get_last_active_order_summary",
+            side_effect=glovo.GlovoApiError(401, {}),
         ),
         patch.object(glovo, "login") as login,
     ):
@@ -78,7 +85,8 @@ async def test_without_a_password_a_rejection_starts_reauthentication(
     login.assert_not_called()
     assert entry.state is ConfigEntryState.SETUP_ERROR
     assert any(
-        flow["context"]["source"] == "reauth" for flow in hass.config_entries.flow.async_progress()
+        flow["context"]["source"] == "reauth"
+        for flow in hass.config_entries.flow.async_progress()
     )
 
 
@@ -86,7 +94,9 @@ async def test_a_refused_password_starts_reauthentication(hass: HomeAssistant) -
     entry = _entry(**{CONF_EMAIL: "jane@example.com", CONF_PASSWORD: "changed"})
     with (
         patch.object(
-            glovo, "get_last_active_order_summary", side_effect=glovo.GlovoApiError(401, {})
+            glovo,
+            "get_last_active_order_summary",
+            side_effect=glovo.GlovoApiError(401, {}),
         ),
         patch.object(glovo, "login", side_effect=glovo.GlovoApiError(401, {})),
     ):
@@ -94,28 +104,39 @@ async def test_a_refused_password_starts_reauthentication(hass: HomeAssistant) -
 
     assert entry.state is ConfigEntryState.SETUP_ERROR
     assert any(
-        flow["context"]["source"] == "reauth" for flow in hass.config_entries.flow.async_progress()
+        flow["context"]["source"] == "reauth"
+        for flow in hass.config_entries.flow.async_progress()
     )
 
 
-async def test_a_code_wanted_at_sign_in_starts_reauthentication(hass: HomeAssistant) -> None:
+async def test_a_code_wanted_at_sign_in_starts_reauthentication(
+    hass: HomeAssistant,
+) -> None:
     entry = _entry(**{CONF_EMAIL: "jane@example.com", CONF_PASSWORD: "pw"})
     with (
         patch.object(
-            glovo, "get_last_active_order_summary", side_effect=glovo.GlovoApiError(401, {})
+            glovo,
+            "get_last_active_order_summary",
+            side_effect=glovo.GlovoApiError(401, {}),
         ),
-        patch.object(glovo, "login", side_effect=glovo.GlovoTwoFactorRequired("2fa", IDENTITY)),
+        patch.object(
+            glovo, "login", side_effect=glovo.GlovoTwoFactorRequired("2fa", IDENTITY)
+        ),
     ):
         await _setup(hass, entry)
 
     assert entry.state is ConfigEntryState.SETUP_ERROR
 
 
-async def test_glovo_being_down_is_not_a_reason_to_sign_in_again(hass: HomeAssistant) -> None:
+async def test_glovo_being_down_is_not_a_reason_to_sign_in_again(
+    hass: HomeAssistant,
+) -> None:
     entry = _entry(**{CONF_EMAIL: "jane@example.com", CONF_PASSWORD: "pw"})
     with (
         patch.object(
-            glovo, "get_last_active_order_summary", side_effect=glovo.GlovoApiError(503, {})
+            glovo,
+            "get_last_active_order_summary",
+            side_effect=glovo.GlovoApiError(503, {}),
         ),
         patch.object(glovo, "login") as login,
     ):
@@ -125,7 +146,9 @@ async def test_glovo_being_down_is_not_a_reason_to_sign_in_again(hass: HomeAssis
     assert entry.state is ConfigEntryState.SETUP_RETRY
 
 
-async def test_signing_in_is_not_tried_again_within_minutes(hass: HomeAssistant) -> None:
+async def test_signing_in_is_not_tried_again_within_minutes(
+    hass: HomeAssistant,
+) -> None:
     entry = _entry(**{CONF_EMAIL: "jane@example.com", CONF_PASSWORD: "pw"})
     empty = glovo.empty_active_order_summary()
     answers = [
@@ -146,5 +169,6 @@ async def test_signing_in_is_not_tried_again_within_minutes(hass: HomeAssistant)
 
     assert login.call_count == 1
     assert any(
-        flow["context"]["source"] == "reauth" for flow in hass.config_entries.flow.async_progress()
+        flow["context"]["source"] == "reauth"
+        for flow in hass.config_entries.flow.async_progress()
     )

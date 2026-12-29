@@ -18,7 +18,10 @@ from custom_components.glovo.const import CONF_SCAN_INTERVAL, CONF_TOKEN, DOMAIN
 
 from .conftest import token_json
 
-IDENTITY = {"device_urn": "glv:device:22222222-2222-2222-2222-222222222222", "client_id": "cid"}
+IDENTITY = {
+    "device_urn": "glv:device:22222222-2222-2222-2222-222222222222",
+    "client_id": "cid",
+}
 EMAIL = "jane.doe@example.com"
 
 
@@ -27,10 +30,15 @@ def glovo_api() -> Generator[dict[str, Any]]:
     """Stand in for Glovo: signing in works, and no order is active."""
     mocks: dict[str, Any] = {}
     with (
-        patch.object(glovo, "get_login_methods", return_value=["GOOGLE", "PASSWORD"]) as methods,
+        patch.object(
+            glovo, "get_login_methods", return_value=["GOOGLE", "PASSWORD"]
+        ) as methods,
+        patch.object(glovo, "new_identity", return_value=dict(IDENTITY)),
         patch.object(glovo, "login", return_value=token_json(**IDENTITY)) as login,
         patch.object(glovo, "start_two_factor") as start,
-        patch.object(glovo, "verify_two_factor", return_value=token_json(**IDENTITY)) as verify,
+        patch.object(
+            glovo, "verify_two_factor", return_value=token_json(**IDENTITY)
+        ) as verify,
         patch.object(glovo, "get_profile_email", side_effect=lambda t: (EMAIL, t)),
         patch.object(
             glovo,
@@ -69,7 +77,10 @@ async def test_an_account_is_added_with_its_email_and_password(
     assert result["title"] == "jane.doe"
     assert result["data"][CONF_EMAIL] == EMAIL
     assert result["data"][CONF_PASSWORD] == "pw"
-    assert glovo.identity_of(glovo.parse_token_json(result["data"][CONF_TOKEN])) == IDENTITY
+    assert (
+        glovo.identity_of(glovo.parse_token_json(result["data"][CONF_TOKEN]))
+        == IDENTITY
+    )
     assert result["result"].unique_id == "4242"
     assert glovo_api["login"].call_args.args[:2] == (EMAIL, "pw")
 
@@ -128,7 +139,9 @@ async def test_the_name_is_the_account_id_when_there_is_no_email(
 async def test_a_named_account_uses_the_name(hass: HomeAssistant) -> None:
     form = await _start_password_form(hass)
 
-    result = await hass.config_entries.flow.async_configure(form["flow_id"], _typed(name="Mine"))
+    result = await hass.config_entries.flow.async_configure(
+        form["flow_id"], _typed(name="Mine")
+    )
 
     assert result["title"] == "Mine"
 
@@ -142,7 +155,9 @@ async def test_a_wrong_password_is_reported_and_can_be_retyped(
     result = await hass.config_entries.flow.async_configure(form["flow_id"], _typed())
 
     assert result["type"] is FlowResultType.FORM
-    assert result["errors"] == {"base": "invalid_auth"}
+    assert result["errors"] == {"base": "sign_in_refused"}
+    # What Glovo answered is shown, so that a refusal can be told from a typo.
+    assert result["description_placeholders"]["detail"] == "HTTP 401 {}"
 
     glovo_api["login"].side_effect = None
     glovo_api["login"].return_value = token_json(**IDENTITY)
@@ -175,7 +190,9 @@ async def test_glovo_being_unreachable_is_reported(
 
 
 async def test_the_same_account_cannot_be_added_twice(hass: HomeAssistant) -> None:
-    MockConfigEntry(domain=DOMAIN, unique_id="4242", title="Other", data={}).add_to_hass(hass)
+    MockConfigEntry(
+        domain=DOMAIN, unique_id="4242", title="Other", data={}
+    ).add_to_hass(hass)
     form = await _start_password_form(hass)
 
     result = await hass.config_entries.flow.async_configure(form["flow_id"], _typed())
@@ -196,7 +213,9 @@ async def test_a_code_is_asked_for_when_glovo_wants_one(
     assert result["step_id"] == "two_factor"
     glovo_api["start"].assert_called_once()
 
-    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"code": " 123456 "})
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"code": " 123456 "}
+    )
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert glovo_api["verify"].call_args.args == ("2fa", "123456", IDENTITY)
@@ -212,7 +231,9 @@ async def test_a_wrong_code_can_be_retyped(
     form = await _start_password_form(hass)
     step = await hass.config_entries.flow.async_configure(form["flow_id"], _typed())
 
-    result = await hass.config_entries.flow.async_configure(step["flow_id"], {"code": "000000"})
+    result = await hass.config_entries.flow.async_configure(
+        step["flow_id"], {"code": "000000"}
+    )
 
     assert result["step_id"] == "two_factor"
     assert result["errors"] == {"base": "invalid_code"}
@@ -221,7 +242,9 @@ async def test_a_wrong_code_can_be_retyped(
 
     glovo_api["verify"].side_effect = None
     glovo_api["verify"].return_value = token_json(**IDENTITY)
-    result = await hass.config_entries.flow.async_configure(step["flow_id"], {"code": "123456"})
+    result = await hass.config_entries.flow.async_configure(
+        step["flow_id"], {"code": "123456"}
+    )
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
 
@@ -277,7 +300,11 @@ async def test_reauthentication_asks_only_for_the_password(
         domain=DOMAIN,
         unique_id="4242",
         title="Glovo",
-        data={CONF_TOKEN: token_json(**IDENTITY), CONF_EMAIL: EMAIL, CONF_PASSWORD: "old"},
+        data={
+            CONF_TOKEN: token_json(**IDENTITY),
+            CONF_EMAIL: EMAIL,
+            CONF_PASSWORD: "old",
+        },
         options={CONF_SCAN_INTERVAL: 15},
     )
     entry.add_to_hass(hass)
@@ -305,7 +332,11 @@ async def test_reauthentication_refuses_another_account(
         domain=DOMAIN,
         unique_id="999",
         title="Glovo",
-        data={CONF_TOKEN: token_json(sub="999"), CONF_EMAIL: EMAIL, CONF_PASSWORD: "old"},
+        data={
+            CONF_TOKEN: token_json(sub="999"),
+            CONF_EMAIL: EMAIL,
+            CONF_PASSWORD: "old",
+        },
         options={CONF_SCAN_INTERVAL: 15},
     )
     entry.add_to_hass(hass)
