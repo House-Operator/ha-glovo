@@ -61,7 +61,7 @@ The token is a long string starting with `eyJ`. If yours starts with `dh:`, it c
 
 Use **Configure** (Options) later to change the update interval, or to paste a new refresh token (leave the token field empty to keep the current one).
 
-> Multiple accounts are supported: add the integration once per account, each with its own sign-in. The optional **Account name** becomes the device name and part of the entity IDs. If left empty it defaults to the part of the account email before the `@` (for example `Glovo (jane.doe)`), or `Glovo <account id>` if the email can't be fetched. The same account can't be added twice.
+> Multiple accounts are supported: add the integration once per account, each with its own sign-in. The optional **Account name** becomes the device name and part of the entity IDs. If left empty it defaults to the part of the account email before the `@` (`jane.doe@example.com` becomes `jane.doe`), or `Glovo <account id>` if the email isn't known. The same account can't be added twice.
 
 Make sure your Home Assistant **timezone** is set correctly under **Settings → System → General**. ETA windows (`Original ETA`, scheduled delivery times) and minute countdowns (`ETA min` / `ETA max`) are calculated in that timezone — a wrong value will shift all arrival times.
 

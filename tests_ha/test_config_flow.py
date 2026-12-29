@@ -66,12 +66,63 @@ async def test_an_account_is_added_with_its_email_and_password(
     result = await hass.config_entries.flow.async_configure(form["flow_id"], _typed())
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert result["title"] == "Glovo (jane.doe)"
+    assert result["title"] == "jane.doe"
     assert result["data"][CONF_EMAIL] == EMAIL
     assert result["data"][CONF_PASSWORD] == "pw"
     assert glovo.identity_of(glovo.parse_token_json(result["data"][CONF_TOKEN])) == IDENTITY
     assert result["result"].unique_id == "4242"
     assert glovo_api["login"].call_args.args[:2] == (EMAIL, "pw")
+
+
+async def test_the_name_comes_from_the_typed_email_without_asking_glovo(
+    hass: HomeAssistant,
+) -> None:
+    form = await _start_password_form(hass)
+
+    with patch.object(glovo, "get_profile_email") as profile:
+        result = await hass.config_entries.flow.async_configure(
+            form["flow_id"], _typed(**{CONF_EMAIL: "User@Example.com"})
+        )
+
+    assert result["title"] == "User"
+    profile.assert_not_called()
+
+
+async def test_the_name_of_a_pasted_token_comes_from_the_profile_email(
+    hass: HomeAssistant,
+) -> None:
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    form = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"next_step_id": "token"}
+    )
+    with patch.object(glovo, "build_token_json", return_value=token_json()):
+        result = await hass.config_entries.flow.async_configure(
+            form["flow_id"], {"refresh_token": "eyJpasted", CONF_SCAN_INTERVAL: 15}
+        )
+
+    assert result["title"] == "jane.doe"
+
+
+async def test_the_name_is_the_account_id_when_there_is_no_email(
+    hass: HomeAssistant,
+) -> None:
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    form = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"next_step_id": "token"}
+    )
+    with (
+        patch.object(glovo, "build_token_json", return_value=token_json()),
+        patch.object(glovo, "get_profile_email", side_effect=lambda t: (None, t)),
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            form["flow_id"], {"refresh_token": "eyJpasted", CONF_SCAN_INTERVAL: 15}
+        )
+
+    assert result["title"] == "Glovo 4242"
 
 
 async def test_a_named_account_uses_the_name(hass: HomeAssistant) -> None:

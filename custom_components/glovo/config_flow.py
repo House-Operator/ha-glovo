@@ -141,23 +141,27 @@ def _is_legacy_unique_id(unique_id: str | None) -> bool:
 
 
 async def _default_account_name(
-    hass: HomeAssistant, token_json: str, account_id: str
+    hass: HomeAssistant, token_json: str, account_id: str, email: str | None = None
 ) -> tuple[str, str]:
     """Build a default entry name tied to the account. Returns (name, token_json).
 
-    Uses the account email username (before the "@") when the profile can be fetched, otherwise the
-    account id. Never fails: the profile lookup is display-only. The returned
-    token JSON must be stored, as the lookup may have rotated the refresh token.
+    The name is the part of the account email before the "@" (jane.doe@example.com becomes
+    jane.doe). The email is the one that was typed when there is one, otherwise it is read
+    from the profile; failing that the name is "Glovo" and the account id. Never fails: the
+    profile lookup is display-only. The returned token JSON must be stored, as the lookup may
+    have rotated the refresh token.
     """
-    try:
-        email, token_json = await hass.async_add_executor_job(
-            glovo.get_profile_email, token_json
-        )
-    except Exception:  # noqa: BLE001 - cosmetic lookup must never block setup
-        _LOGGER.debug("Could not fetch Glovo profile for the default name")
-        email = None
-    if email:
-        return f"{DEFAULT_NAME} ({glovo.email_username(email)})", token_json
+    if not email:
+        try:
+            email, token_json = await hass.async_add_executor_job(
+                glovo.get_profile_email, token_json
+            )
+        except Exception:  # noqa: BLE001 - cosmetic lookup must never block setup
+            _LOGGER.debug("Could not fetch Glovo profile for the default name")
+            email = None
+    username = glovo.email_username(email) if email else ""
+    if username:
+        return username, token_json
     return f"{DEFAULT_NAME} {account_id}", token_json
 
 
@@ -386,11 +390,11 @@ class GlovoConfigFlow(_ValidatedTokenMixin, ConfigFlow, domain=DOMAIN):
         # misleading name clash.
         await self.async_set_unique_id(account_id)
         self._abort_if_unique_id_configured()
-        # Blank name -> tie it to the account, e.g. "Glovo (jane.doe)" or "Glovo 69769802".
+        # Blank name -> the email before the "@", e.g. "jane.doe", or "Glovo 69769802".
         name = (user_input.get(CONF_NAME) or "").strip()
         if not name:
             name, token_json = await _default_account_name(
-                self.hass, token_json, account_id
+                self.hass, token_json, account_id, extra.get(CONF_EMAIL)
             )
             # The profile lookup may have rotated the token again.
             if remember is not None:
